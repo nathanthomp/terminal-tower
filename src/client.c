@@ -22,6 +22,7 @@ typedef struct {
     bool running;
     bool verbose;
     int socket;
+    Protocol protocol;
     Address server;
     Game game;
 
@@ -75,6 +76,12 @@ void client_set_status(Client *client, const Status status) {
     pthread_mutex_unlock(&client->mutex);
 }
 
+static void client_handle_server_error(Client *client, const Message *message) {
+    printf("[ERROR] Server error: %.*s\n", message->length, message->content);
+    client_set_status(client, STATUS_ERRORED);
+    client_stop(client);
+}
+
 void client_get_game(Client *client, Game *game) {
     pthread_mutex_lock(&client->mutex);
     *game = client->game;
@@ -99,21 +106,26 @@ void *client_network_handler(void *arg) {
                  client->id, server_address, ntohs(client->server.sin_port));
 
     Message connect_request = message_init(MESSAGE_PLAYER_CONNECT, client->id);
+    connect_request.flags |= MESSAGE_FLAG_RELIABLE;
     client_debug(client, "Sending PLAYER_CONNECT (type=%u, %zu-byte datagram)",
                  connect_request.type, sizeof(connect_request));
-    Result send_result = protocol_send(client->socket, &connect_request, &client->server);
+    Result send_result = protocol_send(&client->protocol, &connect_request, &client->server);
     client_debug(client, "PLAYER_CONNECT send result: %d%s", send_result,
                  send_result == RESULT_SENT
                      ? " (accepted by local socket; this does not confirm delivery)"
                      : " (send failed)");
 
     Message connect_response;
-    client_debug(client, "Waiting up to %d seconds for PLAYER_CONNECT_ACK",
+    client_debug(client, "Waiting for PLAYER_CONNECT_ACK with %d-second retry intervals",
                  PROTOCOL_TIMEOUT_SECONDS);
-    Result connection_result = protocol_wait(client->socket, &connect_response, &client->server,
+    Result connection_result = protocol_wait(&client->protocol, &connect_response, &client->server,
                                              MESSAGE_PLAYER_CONNECT_ACK, PROTOCOL_TIMEOUT_SECONDS);
     client_debug(client, "PLAYER_CONNECT_ACK wait result: %d", connection_result);
 
+    if (connection_result == RESULT_MESSAGE && connect_response.type == MESSAGE_ERROR) {
+        client_handle_server_error(client, &connect_response);
+        return NULL;
+    }
     if (connection_result < 0) {
         client_set_status(client, STATUS_ERRORED);
         printf("[ERROR] Unable to connect to server\n");
@@ -124,12 +136,16 @@ void *client_network_handler(void *arg) {
                  connect_response.session_id);
 
     Message game_response;
-    client_debug(client, "Waiting up to %d seconds for initial GAME_STATE",
+    client_debug(client, "Waiting for initial GAME_STATE with %d-second retry intervals",
                  PROTOCOL_TIMEOUT_SECONDS);
-    Result game_result = protocol_wait(client->socket, &game_response, &client->server,
+    Result game_result = protocol_wait(&client->protocol, &game_response, &client->server,
                                        MESSAGE_GAME_STATE, PROTOCOL_TIMEOUT_SECONDS);
     client_debug(client, "Initial GAME_STATE wait result: %d", game_result);
 
+    if (game_result == RESULT_MESSAGE && game_response.type == MESSAGE_ERROR) {
+        client_handle_server_error(client, &game_response);
+        return NULL;
+    }
     if (game_result < 0) {
         client_set_status(client, STATUS_ERRORED);
         printf("[ERROR] Unable to get game state from server\n");
@@ -153,7 +169,7 @@ void *client_network_handler(void *arg) {
 
     while (client_running(client)) {
         Message message;
-        Result result = protocol_receive(client->socket, &message, &client->server);
+        Result result = protocol_receive(&client->protocol, &message, &client->server);
 
         if (result == RESULT_MESSAGE) {
             switch (message.type) {
@@ -173,13 +189,11 @@ void *client_network_handler(void *arg) {
             }
             case MESSAGE_PING: {
                 Message pong = message_init(MESSAGE_PONG, "Pong");
-                protocol_send(client->socket, &pong, &client->server);
+                protocol_send(&client->protocol, &pong, &client->server);
                 break;
             }
             case MESSAGE_ERROR: {
-                printf("[ERROR] Server error: %s\n", message.content);
-                client_set_status(client, STATUS_ERRORED);
-                client_stop(client);
+                client_handle_server_error(client, &message);
                 break;
             }
             default:
@@ -195,8 +209,10 @@ void *client_network_handler(void *arg) {
     }
 
     Message disconnect = message_init(MESSAGE_PLAYER_DISCONNECT, "Disconnecting");
-    Result disconnect_result = protocol_send(client->socket, &disconnect, &client->server);
-    client_debug(client, "PLAYER_DISCONNECT send result: %d", disconnect_result);
+    disconnect.flags |= MESSAGE_FLAG_RELIABLE;
+    Result disconnect_result = protocol_send_wait_ack(
+        &client->protocol, &disconnect, &client->server, PROTOCOL_TIMEOUT_SECONDS);
+    client_debug(client, "PLAYER_DISCONNECT completion result: %d", disconnect_result);
 
     return NULL;
 }
@@ -289,6 +305,10 @@ int client_init(Client *client, Address *server, bool verbose) {
     }
 
     client->socket = socket_fd;
+    if (protocol_init(&client->protocol, socket_fd) != 0) {
+        close(socket_fd);
+        return EXIT_FAILURE;
+    }
     client_debug(client, "UDP socket created (fd=%d)", socket_fd);
 
     char player_id[MAX_PLAYER_ID_LENGTH];
@@ -606,7 +626,7 @@ int main(int argc, char *argv[]) {
                 if (game.state == STATE_PLAYING) {
                     const char *direction = input == 'a' ? "left" : "right";
                     Message message = message_init(MESSAGE_PLAYER_MOVE, direction);
-                    protocol_send(client.socket, &message, &client.server);
+                    protocol_send(&client.protocol, &message, &client.server);
                 }
                 break;
             }
@@ -615,7 +635,7 @@ int main(int argc, char *argv[]) {
                 client_get_game(&client, &game);
                 if (game.state == STATE_PLAYING) {
                     Message message = message_init(MESSAGE_PLAYER_JUMP, "jump");
-                    protocol_send(client.socket, &message, &client.server);
+                    protocol_send(&client.protocol, &message, &client.server);
                 }
                 break;
             }
@@ -624,7 +644,8 @@ int main(int argc, char *argv[]) {
                 client_get_game(&client, &game);
                 if (game.state == STATE_READY || game.state == STATE_ENDED) {
                     Message message = message_init(MESSAGE_GAME_START, "start");
-                    protocol_send(client.socket, &message, &client.server);
+                    message.flags |= MESSAGE_FLAG_RELIABLE;
+                    protocol_send(&client.protocol, &message, &client.server);
                 }
                 break;
             }
@@ -659,6 +680,7 @@ int main(int argc, char *argv[]) {
     terminal_clear();
 
     queue_destroy(&client.input_queue);
+    protocol_destroy(&client.protocol);
     close(client.socket);
 
     return EXIT_SUCCESS;
