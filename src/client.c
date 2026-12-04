@@ -2,9 +2,11 @@
 #include "include/protocol.h"
 #include "include/queue.h"
 #include <arpa/inet.h>
+#include <errno.h>
 #include <linux/input.h>
 #include <netdb.h>
 #include <pthread.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,6 +20,7 @@ typedef enum { STATUS_CONNECTING, STATUS_CONNECTED, STATUS_DISCONNECTED, STATUS_
 
 typedef struct {
     bool running;
+    bool verbose;
     int socket;
     Address server;
     Game game;
@@ -33,6 +36,19 @@ typedef struct {
     char input_queue_elements[QUEUE_CAPACITY];
     Queue input_queue;
 } Client;
+
+static void client_debug(const Client *client, const char *format, ...) {
+    if (!client->verbose) {
+        return;
+    }
+
+    va_list args;
+    va_start(args, format);
+    fputs("[DEBUG] ", stderr);
+    vfprintf(stderr, format, args);
+    fputc('\n', stderr);
+    va_end(args);
+}
 
 bool client_running(Client *client) {
     pthread_mutex_lock(&client->mutex);
@@ -74,12 +90,29 @@ void client_set_game(Client *client, const Game *game) {
 void *client_network_handler(void *arg) {
     Client *client = (Client *)arg;
 
+    char server_ip[INET_ADDRSTRLEN];
+    const char *server_address =
+        inet_ntop(AF_INET, &client->server.sin_addr, server_ip, sizeof(server_ip)) == NULL
+            ? "<invalid IPv4 address>"
+            : server_ip;
+    client_debug(client, "Connection thread started for player '%s'; destination is %s:%u",
+                 client->id, server_address, ntohs(client->server.sin_port));
+
     Message connect_request = message_init(MESSAGE_PLAYER_CONNECT, client->id);
-    protocol_send(client->socket, &connect_request, &client->server);
+    client_debug(client, "Sending PLAYER_CONNECT (type=%u, %zu-byte datagram)",
+                 connect_request.type, sizeof(connect_request));
+    Result send_result = protocol_send(client->socket, &connect_request, &client->server);
+    client_debug(client, "PLAYER_CONNECT send result: %d%s", send_result,
+                 send_result == RESULT_SENT
+                     ? " (accepted by local socket; this does not confirm delivery)"
+                     : " (send failed)");
 
     Message connect_response;
+    client_debug(client, "Waiting up to %d seconds for PLAYER_CONNECT_ACK",
+                 PROTOCOL_TIMEOUT_SECONDS);
     Result connection_result = protocol_wait(client->socket, &connect_response, &client->server,
                                              MESSAGE_PLAYER_CONNECT_ACK, PROTOCOL_TIMEOUT_SECONDS);
+    client_debug(client, "PLAYER_CONNECT_ACK wait result: %d", connection_result);
 
     if (connection_result < 0) {
         client_set_status(client, STATUS_ERRORED);
@@ -87,10 +120,15 @@ void *client_network_handler(void *arg) {
         client_stop(client);
         return NULL;
     }
+    client_debug(client, "Received PLAYER_CONNECT_ACK with session ID %u",
+                 connect_response.session_id);
 
     Message game_response;
+    client_debug(client, "Waiting up to %d seconds for initial GAME_STATE",
+                 PROTOCOL_TIMEOUT_SECONDS);
     Result game_result = protocol_wait(client->socket, &game_response, &client->server,
                                        MESSAGE_GAME_STATE, PROTOCOL_TIMEOUT_SECONDS);
+    client_debug(client, "Initial GAME_STATE wait result: %d", game_result);
 
     if (game_result < 0) {
         client_set_status(client, STATUS_ERRORED);
@@ -98,6 +136,7 @@ void *client_network_handler(void *arg) {
         client_stop(client);
         return NULL;
     }
+    client_debug(client, "Received initial GAME_STATE; validating payload");
 
     client_set_status(client, STATUS_CONNECTED);
 
@@ -109,6 +148,8 @@ void *client_network_handler(void *arg) {
         return NULL;
     }
     client_set_game(client, &game);
+    client_debug(client, "Connected; initial game state=%d, player count=%zu", game.state,
+                 game.player_count);
 
     while (client_running(client)) {
         Message message;
@@ -154,7 +195,8 @@ void *client_network_handler(void *arg) {
     }
 
     Message disconnect = message_init(MESSAGE_PLAYER_DISCONNECT, "Disconnecting");
-    protocol_send(client->socket, &disconnect, &client->server);
+    Result disconnect_result = protocol_send(client->socket, &disconnect, &client->server);
+    client_debug(client, "PLAYER_DISCONNECT send result: %d", disconnect_result);
 
     return NULL;
 }
@@ -195,7 +237,15 @@ void *client_input_handler(void *arg) {
     return NULL;
 }
 
-int client_resolve_address(const char *server_name, const char *server_port, Address *server) {
+int client_resolve_address(const char *server_name, const char *server_port, Address *server,
+                           bool verbose) {
+    if (verbose) {
+        fprintf(stderr, "[DEBUG] Configuring server destination for %s:%s\n", server_name,
+                server_port);
+        fprintf(stderr,
+                "[DEBUG] Hostname resolution is currently commented out; client code uses "
+                "hardcoded address 0.0.0.0\n");
+    }
     // struct addrinfo hints = {0};
     // hints.ai_family = AF_INET;
     // hints.ai_socktype = SOCK_DGRAM;
@@ -230,43 +280,62 @@ int client_resolve_address(const char *server_name, const char *server_port, Add
         return EXIT_FAILURE;
     }
 
+    if (verbose) {
+        char server_ip[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &server->sin_addr, server_ip, sizeof(server_ip)) != NULL) {
+            fprintf(stderr, "[DEBUG] Configured UDP destination: %s:%u\n", server_ip,
+                    ntohs(server->sin_port));
+        }
+    }
+
     return EXIT_SUCCESS;
 }
 
-int client_init(Client *client, Address *server) {
+int client_init(Client *client, Address *server, bool verbose) {
     pthread_mutex_init(&client->mutex, NULL);
     pthread_cond_init(&client->condition, NULL);
 
     client->running = true;
+    client->verbose = verbose;
     client->server = *server;
 
+    client_debug(client, "Creating UDP/IPv4 socket");
     int socket_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (socket_fd == -1) {
+        client_debug(client, "socket() failed: %s", strerror(errno));
         printf("[ERROR] Socket failed\n");
         return EXIT_FAILURE;
     }
 
     client->socket = socket_fd;
+    client_debug(client, "UDP socket created (fd=%d)", socket_fd);
 
-    char hostname[256];
-    if (gethostname(hostname, sizeof(hostname)) == -1) {
-        perror("[ERROR] Failed to get hostname");
+    char player_id[MAX_PLAYER_ID_LENGTH];
+    client_debug(client, "Reading player ID from standard input");
+    printf("Enter player id: ");
+    if (fgets(player_id, sizeof(player_id), stdin) == NULL) {
+        if (feof(stdin)) {
+            client_debug(client, "Standard input reached EOF before a player ID was read");
+        } else if (ferror(stdin)) {
+            client_debug(client, "Reading player ID failed: %s", strerror(errno));
+        }
+        printf("[ERROR] Bad input\n");
         close(socket_fd);
         return EXIT_FAILURE;
     }
-    hostname[sizeof(hostname) - 1] = '\0';
 
-    size_t hostname_length = strlen(hostname);
-    if (hostname_length == 0 || hostname_length >= sizeof(client->id)) {
-        fprintf(stderr, "[ERROR] Hostname must be between 1 and %zu characters to use as player ID\n",
-                sizeof(client->id) - 1);
+    player_id[strcspn(player_id, "\n")] = 0;
+    if (player_id[0] == '\0') {
+        printf("[ERROR] Player ID cannot be empty\n");
         close(socket_fd);
         return EXIT_FAILURE;
     }
 
-    memcpy(client->id, hostname, hostname_length + 1);
-    printf("[INFO] Using hostname as player ID: %s\n", client->id);
+    strncpy(client->id, player_id, sizeof(client->id) - 1);
+    client->id[sizeof(client->id) - 1] = '\0';
+    client_debug(client, "Player ID set to '%s'", client->id);
 
+    client_debug(client, "Starting network handler thread");
     if (pthread_create(&client->network_handler, NULL, client_network_handler, client) != 0) {
         printf("[ERROR] Failed to create network listener thread\n");
         close(client->socket);
@@ -275,6 +344,7 @@ int client_init(Client *client, Address *server) {
 
     queue_init(&client->input_queue, &client->input_queue_elements, sizeof(char));
 
+    client_debug(client, "Starting terminal input handler thread");
     if (pthread_create(&client->input_handler, NULL, client_input_handler, client) != 0) {
         printf("[ERROR] Failed to create input listener thread\n");
         close(client->socket);
@@ -478,24 +548,42 @@ void terminal_render(Terminal *terminal, Client *client) {
 }
 
 int main(int argc, char *argv[]) {
-    if ((argc > 1 && strcmp(argv[1], "-h") == 0) || argc < 5) {
-        printf("Usage: %s -i <server_name> -p <server_port>\n", argv[0]);
-        return EXIT_SUCCESS;
+    const char *server_name = NULL;
+    const char *server_port = NULL;
+    bool verbose = false;
+
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "-h") == 0) {
+            printf("Usage: %s -i <server_name> -p <server_port> [-v]\n", argv[0]);
+            return EXIT_SUCCESS;
+        } else if (strcmp(argv[i], "-v") == 0) {
+            verbose = true;
+        } else if (strcmp(argv[i], "-i") == 0 && i + 1 < argc) {
+            server_name = argv[++i];
+        } else if (strcmp(argv[i], "-p") == 0 && i + 1 < argc) {
+            server_port = argv[++i];
+        } else {
+            fprintf(stderr, "Usage: %s -i <server_name> -p <server_port> [-v]\n", argv[0]);
+            return EXIT_FAILURE;
+        }
     }
 
-    char *server_name = argv[2];
-    char *server_port = argv[4];
+    if (server_name == NULL || server_port == NULL) {
+        fprintf(stderr, "Usage: %s -i <server_name> -p <server_port> [-v]\n", argv[0]);
+        return EXIT_FAILURE;
+    }
 
     Address server = {0};
-    if (client_resolve_address(server_name, server_port, &server) != EXIT_SUCCESS) {
+    if (client_resolve_address(server_name, server_port, &server, verbose) != EXIT_SUCCESS) {
         return EXIT_FAILURE;
     }
 
     Client client = {0};
-    if (client_init(&client, &server) != EXIT_SUCCESS) {
+    if (client_init(&client, &server, verbose) != EXIT_SUCCESS) {
         return EXIT_FAILURE;
     }
 
+    client_debug(&client, "Querying terminal dimensions");
     struct winsize size;
     if (ioctl(STDOUT_FILENO, TIOCGWINSZ, &size) == -1) {
         printf("[ERROR] Failed to get terminal size\n");
@@ -506,6 +594,8 @@ int main(int argc, char *argv[]) {
     char previous_screen[size.ws_col * size.ws_row];
     char current_screen[size.ws_col * size.ws_row];
     terminal_init(&terminal, size.ws_col, size.ws_row, previous_screen, current_screen);
+    client_debug(&client, "Terminal initialized (%u columns x %u rows)", size.ws_col,
+                 size.ws_row);
 
     while (client_running(&client)) {
         /**
