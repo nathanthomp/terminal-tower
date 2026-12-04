@@ -196,39 +196,39 @@ void *client_input_handler(void *arg) {
 }
 
 int client_resolve_address(const char *server_name, const char *server_port, Address *server) {
-    struct addrinfo hints = {0};
-    hints.ai_family = AF_INET;
-    hints.ai_socktype = SOCK_DGRAM;
-    hints.ai_protocol = IPPROTO_UDP;
+    // struct addrinfo hints = {0};
+    // hints.ai_family = AF_INET;
+    // hints.ai_socktype = SOCK_DGRAM;
+    // hints.ai_protocol = IPPROTO_UDP;
 
-    struct addrinfo *result = NULL;
-    int status = getaddrinfo(server_name, server_port, &hints, &result);
-    if (status != 0) {
-        printf("[ERROR] Failed to resolve server address: %s\n", gai_strerror(status));
-        return EXIT_FAILURE;
-    }
+    // struct addrinfo *result = NULL;
+    // int status = getaddrinfo(server_name, server_port, &hints, &result);
+    // if (status != 0) {
+    //     printf("[ERROR] Failed to resolve server address: %s\n", gai_strerror(status));
+    //     return EXIT_FAILURE;
+    // }
 
-    *server = *(struct sockaddr_in *)result->ai_addr;
+    // *server = *(struct sockaddr_in *)result->ai_addr;
 
-    char ip[INET_ADDRSTRLEN];
-    if (inet_ntop(AF_INET, &server->sin_addr, ip, sizeof(ip)) == NULL) {
-        perror("inet_ntop");
-        freeaddrinfo(result);
-        return EXIT_FAILURE;
-    }
+    // char ip[INET_ADDRSTRLEN];
+    // if (inet_ntop(AF_INET, &server->sin_addr, ip, sizeof(ip)) == NULL) {
+    //     perror("inet_ntop");
+    //     freeaddrinfo(result);
+    //     return EXIT_FAILURE;
+    // }
 
-    printf("[INFO] Resolved server address: %s:%u\n", ip, ntohs(server->sin_port));
-    freeaddrinfo(result);
+    // printf("[INFO] Resolved server address: %s:%u\n", ip, ntohs(server->sin_port));
+    // freeaddrinfo(result);
 
     /**
      * Commented out for testing purposes.
      */
-    // server->sin_family = AF_INET;
-    // server->sin_port = htons(atoi(server_port));
-    // if (inet_pton(AF_INET, "0.0.0.0", &server->sin_addr) <= 0) {
-    //     printf("[ERROR] Invalid server address: %s\n", server_name);
-    //     return EXIT_FAILURE;
-    // }
+    server->sin_family = AF_INET;
+    server->sin_port = htons(atoi(server_port));
+    if (inet_pton(AF_INET, "0.0.0.0", &server->sin_addr) <= 0) {
+        printf("[ERROR] Invalid server address: %s\n", server_name);
+        return EXIT_FAILURE;
+    }
 
     return EXIT_SUCCESS;
 }
@@ -248,23 +248,24 @@ int client_init(Client *client, Address *server) {
 
     client->socket = socket_fd;
 
-    char player_id[MAX_PLAYER_ID_LENGTH];
-    printf("Enter player id: ");
-    if (fgets(player_id, sizeof(player_id), stdin) == NULL) {
-        printf("[ERROR] Bad input\n");
+    char hostname[256];
+    if (gethostname(hostname, sizeof(hostname)) == -1) {
+        perror("[ERROR] Failed to get hostname");
+        close(socket_fd);
+        return EXIT_FAILURE;
+    }
+    hostname[sizeof(hostname) - 1] = '\0';
+
+    size_t hostname_length = strlen(hostname);
+    if (hostname_length == 0 || hostname_length >= sizeof(client->id)) {
+        fprintf(stderr, "[ERROR] Hostname must be between 1 and %zu characters to use as player ID\n",
+                sizeof(client->id) - 1);
         close(socket_fd);
         return EXIT_FAILURE;
     }
 
-    player_id[strcspn(player_id, "\n")] = 0;
-    if (player_id[0] == '\0') {
-        printf("[ERROR] Player ID cannot be empty\n");
-        close(socket_fd);
-        return EXIT_FAILURE;
-    }
-
-    strncpy(client->id, player_id, sizeof(client->id) - 1);
-    client->id[sizeof(client->id) - 1] = '\0';
+    memcpy(client->id, hostname, hostname_length + 1);
+    printf("[INFO] Using hostname as player ID: %s\n", client->id);
 
     if (pthread_create(&client->network_handler, NULL, client_network_handler, client) != 0) {
         printf("[ERROR] Failed to create network listener thread\n");

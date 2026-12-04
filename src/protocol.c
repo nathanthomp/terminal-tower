@@ -1,5 +1,6 @@
 #include "include/protocol.h"
 #include <errno.h>
+#include <stdbool.h>
 #include <stdio.h> // For debugging purposes, remove this in production
 #include <string.h>
 #include <sys/time.h>
