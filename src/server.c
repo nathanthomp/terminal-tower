@@ -7,10 +7,12 @@
 #include <string.h>
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <time.h>
 #include <unistd.h>
 
 #define HEARTBEAT_INTERVAL 5
 #define HEARTBEAT_TIMEOUT 15
+#define RECONNECT_TIMEOUT_SECONDS 30
 
 /**
  * Dispatching
@@ -47,12 +49,17 @@ typedef struct {
 typedef struct {
     uint16_t id;
     bool active;
+    bool awaiting_reconnect;
+    bool thread_started;
+    bool queue_initialized;
     Time last_activity;
     Time last_ping;
+    Time reconnect_deadline;
 
     Address address;
 
     Game *game;
+    pthread_mutex_t *game_mutex;
     Player player;
 
     pthread_t handler;
@@ -70,8 +77,8 @@ typedef struct {
     bool running;
 
     Game game;
+    pthread_mutex_t game_mutex;
     Session sessions[MAX_PLAYERS];
-    size_t session_count;
 
     int socket;
 
@@ -81,24 +88,43 @@ typedef struct {
 
 Session *server_get_session(Server *server, const Address *address) {
     for (int i = 0; i < MAX_PLAYERS; i++) {
-        if (server->sessions[i].active &&
-            server->sessions[i].address.sin_addr.s_addr == address->sin_addr.s_addr &&
-            server->sessions[i].address.sin_port == address->sin_port) {
+        Session *session = &server->sessions[i];
+        pthread_mutex_lock(&session->mutex);
+        bool matches = session->active &&
+                       session->address.sin_addr.s_addr == address->sin_addr.s_addr &&
+                       session->address.sin_port == address->sin_port;
+        pthread_mutex_unlock(&session->mutex);
+        if (matches) {
             return &server->sessions[i];
         }
     }
     return NULL;
 }
 
-/**
- *
- */
-
 bool server_session_active(Session *session) {
     pthread_mutex_lock(&session->mutex);
     bool active = session->active;
     pthread_mutex_unlock(&session->mutex);
     return active;
+}
+
+static void server_queue_game_state(Session *session) {
+    Game game;
+    pthread_mutex_lock(session->game_mutex);
+    game = *session->game;
+    pthread_mutex_unlock(session->game_mutex);
+
+    char buffer[MAX_MESSAGE_SIZE] = {0};
+    game_serialize(&game, buffer);
+
+    Message message = {0};
+    message.type = MESSAGE_GAME_STATE;
+    memcpy(message.content, buffer, sizeof(message.content));
+    DeliverableMessage deliverable = {
+        .message = message,
+        .delivery = DELIVERY_BROADCAST,
+    };
+    queue_enqueue(session->outgoing_queue, &deliverable);
 }
 
 void *server_session_handler(void *arg) {
@@ -119,51 +145,57 @@ void *server_session_handler(void *arg) {
 
             switch (message.type) {
             case MESSAGE_GAME_START: {
-                printf("[INFO] Player %s (%s:%d) has started the game\n", session->player.id,
-                       inet_ntoa(session->address.sin_addr), ntohs(session->address.sin_port));
-                session->game->state = STATE_PLAYING;
-
-                char buffer[128];
-                game_serialize(session->game, buffer);
-
-                DeliverableMessage game_state_message = {
-                    .message = message_init(MESSAGE_GAME_STATE, buffer),
-                    .delivery = DELIVERY_BROADCAST};
-
-                queue_enqueue(session->outgoing_queue, &game_state_message);
+                bool changed = false;
+                pthread_mutex_lock(session->game_mutex);
+                if (session->game->state == STATE_READY) {
+                    session->game->state = STATE_PLAYING;
+                    changed = true;
+                    printf("[INFO] Player %s (%s:%d) has started the game\n", session->player.id,
+                           inet_ntoa(session->address.sin_addr),
+                           ntohs(session->address.sin_port));
+                } else if (session->game->state == STATE_ENDED) {
+                    game_reset(session->game);
+                    if (session->game->player_count == MAX_PLAYERS) {
+                        session->game->state = STATE_READY;
+                    }
+                    changed = true;
+                }
+                pthread_mutex_unlock(session->game_mutex);
+                if (changed) {
+                    server_queue_game_state(session);
+                }
                 break;
             }
             case MESSAGE_GAME_PAUSE: {
-                printf("[INFO] Player %s (%s:%d) has paused the game: %s\n", session->player.id,
-                       inet_ntoa(session->address.sin_addr), ntohs(session->address.sin_port),
+                printf("[INFO] Player %s (%s:%d) has paused the game: %.*s\n",
+                       session->player.id, inet_ntoa(session->address.sin_addr),
+                       ntohs(session->address.sin_port), (int)sizeof(message.content),
                        message.content);
                 break;
             }
             case MESSAGE_PLAYER_MOVE: {
-                if (strcmp(message.content, "left") == 0) {
-                    session->player.x--;
-                } else if (strcmp(message.content, "right") == 0) {
-                    session->player.x++;
+                int delta_x = 0;
+                if (memcmp(message.content, "left", sizeof("left")) == 0) {
+                    delta_x = -1;
+                } else if (memcmp(message.content, "right", sizeof("right")) == 0) {
+                    delta_x = 1;
                 }
 
-                char buffer[128] = {0};
-
-                game_serialize(session->game, buffer);
-                // printf("[INFO] Sending game state: state=%d, players=%zu\n",
-                // session->game->state,
-                //        session->game->player_count);
-                // for (size_t i = 0; i < session->game->player_count; i++) {
-                //     const Player *player = &session->game->players[i];
-                //     printf("[INFO] Player %zu: %s at (%d, %d)\n", i, player->id, player->x,
-                //            player->y);
-                // }
-                Message message = {0};
-                message.type = MESSAGE_GAME_STATE;
-                memcpy(message.content, buffer, sizeof(message.content));
-                DeliverableMessage move_message = {.message = message,
-                                                   .delivery = DELIVERY_BROADCAST};
-
-                queue_enqueue(session->outgoing_queue, &move_message);
+                if (delta_x != 0) {
+                    bool moved;
+                    pthread_mutex_lock(session->game_mutex);
+                    moved = game_move_player(session->game, session->player.id, delta_x, 0);
+                    pthread_mutex_unlock(session->game_mutex);
+                    if (moved) {
+                        server_queue_game_state(session);
+                    }
+                }
+                break;
+            }
+            case MESSAGE_PLAYER_JUMP: {
+                pthread_mutex_lock(session->game_mutex);
+                game_jump_player(session->game, session->player.id);
+                pthread_mutex_unlock(session->game_mutex);
                 break;
             }
             default:
@@ -203,68 +235,132 @@ void *server_session_handler(void *arg) {
         .delivery = DELIVERY_BROADCAST};
     queue_enqueue(session->outgoing_queue, &disconnect);
 
+    bool pause_for_reconnect = false;
+    bool send_game_state = false;
+    pthread_mutex_lock(session->game_mutex);
+    switch (session->game->state) {
+    case STATE_PLAYING:
+        session->game->state = STATE_PAUSED;
+        pause_for_reconnect = true;
+        send_game_state = true;
+        printf("[INFO] Game paused due to player %s (%s:%d) disconnecting from session %d\n",
+               session->player.id, inet_ntoa(session->address.sin_addr),
+               ntohs(session->address.sin_port), session->id);
+        break;
+    case STATE_READY:
+        session->game->state = STATE_WAITING;
+        game_remove_player(session->game, &session->player);
+        send_game_state = true;
+        break;
+    case STATE_WAITING:
+    case STATE_PAUSED:
+    case STATE_ENDED:
+        game_remove_player(session->game, &session->player);
+        send_game_state = true;
+        break;
+    }
+    if (pause_for_reconnect) {
+        Time now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        now.tv_sec += RECONNECT_TIMEOUT_SECONDS;
+        pthread_mutex_lock(&session->mutex);
+        session->awaiting_reconnect = true;
+        session->reconnect_deadline = now;
+        pthread_mutex_unlock(&session->mutex);
+    }
+    pthread_mutex_unlock(session->game_mutex);
+
+    if (send_game_state) {
+        server_queue_game_state(session);
+    }
+
     printf("[INFO] Player %s (%s:%d) disconnected from session %d\n", session->player.id,
            inet_ntoa(session->address.sin_addr), ntohs(session->address.sin_port), session->id);
 
     return NULL;
 }
 
+static void server_session_join(Session *session) {
+    pthread_mutex_lock(&session->mutex);
+    bool thread_started = session->thread_started;
+    pthread_t handler = session->handler;
+    pthread_mutex_unlock(&session->mutex);
+
+    if (thread_started) {
+        pthread_join(handler, NULL);
+        pthread_mutex_lock(&session->mutex);
+        session->thread_started = false;
+        pthread_mutex_unlock(&session->mutex);
+    }
+}
+
 int server_session_connect(Session *session, const Player *player, const Address *address,
-                           const int socket, Queue *outgoing_queue, Game *game) {
-    *session = (Session){0};
+                           const int socket, Queue *outgoing_queue, Game *game,
+                           pthread_mutex_t *game_mutex) {
+    server_session_join(session);
+
+    pthread_mutex_lock(&session->mutex);
+    bool queue_initialized = session->queue_initialized;
+    session->active = false;
+    session->queue_initialized = false;
+    pthread_mutex_unlock(&session->mutex);
+    if (queue_initialized) {
+        queue_destroy(&session->incoming_queue);
+    }
+    queue_init(&session->incoming_queue, session->incoming_queue_elements, sizeof(Message));
+
+    uint16_t session_id = 0;
+    do {
+        if (getrandom(&session_id, sizeof(session_id), 0) != sizeof(session_id)) {
+            fprintf(stderr, "[ERROR] Failed to generate session id for player %s\n", player->id);
+            queue_destroy(&session->incoming_queue);
+            return -1;
+        }
+    } while (session_id == 0);
+
+    pthread_mutex_lock(&session->mutex);
+    session->id = session_id;
     session->address = *address;
     session->player = *player;
     session->game = game;
+    session->game_mutex = game_mutex;
     session->socket = socket;
-    session->handler = 0;
-
+    session->outgoing_queue = outgoing_queue;
+    session->queue_initialized = true;
     clock_gettime(CLOCK_MONOTONIC, &session->last_activity);
     session->last_ping = session->last_activity;
-
-    pthread_mutex_init(&session->mutex, NULL);
-
-    session->outgoing_queue = outgoing_queue;
-    queue_init(&session->incoming_queue, session->incoming_queue_elements, sizeof(Message));
-
-    do {
-        if (getrandom(&session->id, sizeof(session->id), 0) != sizeof(session->id)) {
-            printf("[ERROR] Failed to generate session id for:   %s (%s:%d)\n", session->player.id,
-                   inet_ntoa(session->address.sin_addr), ntohs(session->address.sin_port));
-            return -1;
-        }
-    } while (session->id == 0);
-
     session->active = true;
+    pthread_mutex_unlock(&session->mutex);
+
     if (pthread_create(&session->handler, NULL, server_session_handler, session) != 0) {
-        fprintf(stderr, "[ERROR] Failed to create session thread for  %s (%s:%d)\n",
-                session->player.id, inet_ntoa(session->address.sin_addr),
-                ntohs(session->address.sin_port));
+        fprintf(stderr, "[ERROR] Failed to create session thread for player %s\n", player->id);
+        pthread_mutex_lock(&session->mutex);
         session->active = false;
+        pthread_mutex_unlock(&session->mutex);
         return -1;
     }
 
+    pthread_mutex_lock(&session->mutex);
+    session->thread_started = true;
+    session->awaiting_reconnect = false;
+    pthread_mutex_unlock(&session->mutex);
     return 0;
 }
 
-void server_session_process(Session *session, const Game *game, const Message *message) {
+void server_session_process(Session *session, const Message *message) {
     pthread_mutex_lock(&session->mutex);
-    queue_enqueue(&session->incoming_queue, message);
-    clock_gettime(CLOCK_MONOTONIC, &session->last_activity);
+    if (session->active) {
+        queue_enqueue(&session->incoming_queue, message);
+        clock_gettime(CLOCK_MONOTONIC, &session->last_activity);
+    }
     pthread_mutex_unlock(&session->mutex);
 }
 
 void server_session_disconnect(Session *session) {
     pthread_mutex_lock(&session->mutex);
-    bool active = session->active;
-    if (active) {
-        session->active = false;
-    }
+    session->active = false;
     pthread_mutex_unlock(&session->mutex);
-
-    if (active) {
-        pthread_join(session->handler, NULL);
-        queue_destroy(&session->incoming_queue);
-    }
+    server_session_join(session);
 }
 
 /**
@@ -277,11 +373,116 @@ void server_unicast(Server *server, const Address *address, const Message *messa
 
 void server_broadcast(Server *server, const Message *message) {
     for (int i = 0; i < MAX_PLAYERS; i++) {
-        const Session session = server->sessions[i];
-        if (session.active) {
-            protocol_send(server->socket, message, &session.address);
+        Session *session = &server->sessions[i];
+        pthread_mutex_lock(&session->mutex);
+        bool active = session->active;
+        Address address = session->address;
+        pthread_mutex_unlock(&session->mutex);
+        if (active) {
+            protocol_send(server->socket, message, &address);
         }
     }
+}
+
+static void server_broadcast_game_state(Server *server) {
+    Game game;
+    pthread_mutex_lock(&server->game_mutex);
+    game = server->game;
+    pthread_mutex_unlock(&server->game_mutex);
+
+    char buffer[MAX_MESSAGE_SIZE] = {0};
+    game_serialize(&game, buffer);
+    Message message = {0};
+    message.type = MESSAGE_GAME_STATE;
+    memcpy(message.content, buffer, sizeof(message.content));
+    server_broadcast(server, &message);
+}
+
+static void server_update_fsm(Server *server) {
+    Time now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    bool ended_by_timeout = false;
+
+    pthread_mutex_lock(&server->game_mutex);
+    if (server->game.state == STATE_PAUSED) {
+        for (size_t i = 0; i < MAX_PLAYERS; i++) {
+            Session *session = &server->sessions[i];
+            pthread_mutex_lock(&session->mutex);
+            bool expired = session->awaiting_reconnect &&
+                           (now.tv_sec > session->reconnect_deadline.tv_sec ||
+                            (now.tv_sec == session->reconnect_deadline.tv_sec &&
+                             now.tv_nsec >= session->reconnect_deadline.tv_nsec));
+            if (expired) {
+                session->awaiting_reconnect = false;
+                game_remove_player(&server->game, &session->player);
+                server->game.state = STATE_ENDED;
+                ended_by_timeout = true;
+            }
+            pthread_mutex_unlock(&session->mutex);
+            if (ended_by_timeout) {
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&server->game_mutex);
+
+    if (ended_by_timeout) {
+        printf("[INFO] Game ended because the disconnected player did not reconnect in time\n");
+        server_broadcast_game_state(server);
+    }
+}
+
+static void server_update_game_physics(Server *server) {
+    pthread_mutex_lock(&server->game_mutex);
+    bool changed = game_update_physics(&server->game, 1.0f / GAME_TICK_RATE);
+    pthread_mutex_unlock(&server->game_mutex);
+
+    if (changed) {
+        server_broadcast_game_state(server);
+    }
+}
+
+static Session *server_get_reconnectable_session(Server *server, const char *player_id) {
+    pthread_mutex_lock(&server->game_mutex);
+    State game_state = server->game.state;
+    pthread_mutex_unlock(&server->game_mutex);
+    if (game_state != STATE_PLAYING && game_state != STATE_PAUSED) {
+        return NULL;
+    }
+
+    Time now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    for (size_t i = 0; i < MAX_PLAYERS; i++) {
+        Session *session = &server->sessions[i];
+        pthread_mutex_lock(&session->mutex);
+        bool before_deadline =
+            !session->awaiting_reconnect ||
+            now.tv_sec < session->reconnect_deadline.tv_sec ||
+            (now.tv_sec == session->reconnect_deadline.tv_sec &&
+             now.tv_nsec < session->reconnect_deadline.tv_nsec);
+        bool disconnect_detected = session->awaiting_reconnect ||
+                                   (game_state == STATE_PLAYING && session->thread_started);
+        bool matches = disconnect_detected && !session->active && before_deadline &&
+                       strcmp(session->player.id, player_id) == 0;
+        pthread_mutex_unlock(&session->mutex);
+        if (matches) {
+            return session;
+        }
+    }
+    return NULL;
+}
+
+static Session *server_get_free_session(Server *server) {
+    for (size_t i = 0; i < MAX_PLAYERS; i++) {
+        Session *session = &server->sessions[i];
+        pthread_mutex_lock(&session->mutex);
+        bool available = !session->active && !session->awaiting_reconnect;
+        pthread_mutex_unlock(&session->mutex);
+        if (available) {
+            return session;
+        }
+    }
+    return NULL;
 }
 
 int server_init(Server *server, const Address *address) {
@@ -302,8 +503,17 @@ int server_init(Server *server, const Address *address) {
 
     server->game = (Game){0};
     game_init(&server->game);
+    if (pthread_mutex_init(&server->game_mutex, NULL) != 0) {
+        fprintf(stderr, "[ERROR] Failed to initialize game mutex\n");
+        close(socket_fd);
+        return EXIT_FAILURE;
+    }
     for (int i = 0; i < MAX_PLAYERS; i++) {
-        server->sessions[i] = (Session){0};
+        if (pthread_mutex_init(&server->sessions[i].mutex, NULL) != 0) {
+            fprintf(stderr, "[ERROR] Failed to initialize session mutex\n");
+            close(socket_fd);
+            return EXIT_FAILURE;
+        }
     }
 
     queue_init(&server->outgoing_queue, server->outgoing_queue_elements,
@@ -318,103 +528,101 @@ void server_process_incoming(Server *server, const Address *client, const Messag
     Session *session = server_get_session(server, client);
     if (session == NULL) {
         if (request->type != MESSAGE_PLAYER_CONNECT) {
-            // Ignore messages from unknown players
             printf("[WARNING] Received message from unknown player: %s:%d\n",
                    inet_ntoa(client->sin_addr), ntohs(client->sin_port));
-            /**
-             * TODO HERE
-             */
             return;
         }
 
         Player player = {0};
-        strcpy(player.id, request->content);
+        const char *id_end = memchr(request->content, '\0', sizeof(request->content));
+        if (id_end == NULL || id_end == request->content ||
+            (size_t)(id_end - request->content) >= sizeof(player.id)) {
+            Message error = message_init(MESSAGE_ERROR, "Invalid player ID");
+            server_unicast(server, client, &error);
+            return;
+        }
+        memcpy(player.id, request->content, (size_t)(id_end - request->content));
 
-        if (game_add_player(&server->game, &player) != 0) {
-            Message message = message_init(MESSAGE_ERROR, "Cannot add player to game");
-            server_unicast(server, client, &message);
+        Session *reconnect_session = server_get_reconnectable_session(server, player.id);
+        if (reconnect_session != NULL) {
+            pthread_mutex_lock(&reconnect_session->mutex);
+            Player returning_player = reconnect_session->player;
+            pthread_mutex_unlock(&reconnect_session->mutex);
+            if (server_session_connect(reconnect_session, &returning_player, client,
+                                       server->socket, &server->outgoing_queue, &server->game,
+                                       &server->game_mutex) != 0) {
+                Message error = message_init(MESSAGE_ERROR, "Unable to restore player session");
+                server_unicast(server, client, &error);
+                return;
+            }
 
-            /**
-             * TODO HERE
-             */
+            pthread_mutex_lock(&server->game_mutex);
+            if (server->game.state == STATE_PAUSED) {
+                server->game.state = STATE_PLAYING;
+            }
+            pthread_mutex_unlock(&server->game_mutex);
+
+            char session_id[32];
+            snprintf(session_id, sizeof(session_id), "%u",
+                     (unsigned int)reconnect_session->id);
+            Message ack = message_init(MESSAGE_PLAYER_CONNECT_ACK, session_id);
+            ack.session_id = reconnect_session->id;
+            server_unicast(server, client, &ack);
+            Message connected = message_init(MESSAGE_PLAYER_CONNECTED, returning_player.id);
+            server_broadcast(server, &connected);
+            server_broadcast_game_state(server);
             return;
         }
 
-        Session *new_session = NULL;
-        for (size_t i = 0; i < MAX_PLAYERS; i++) {
-            if (!server->sessions[i].active) {
-                new_session = &server->sessions[i];
-                break;
+        Session *new_session = server_get_free_session(server);
+        pthread_mutex_lock(&server->game_mutex);
+        bool can_join = server->game.state == STATE_WAITING || server->game.state == STATE_READY;
+        bool player_added =
+            can_join && game_add_player(&server->game, &player) == 0;
+        pthread_mutex_unlock(&server->game_mutex);
+        if (!player_added || new_session == NULL) {
+            Message error = message_init(MESSAGE_ERROR, "Cannot add player to game");
+            server_unicast(server, client, &error);
+            if (player_added) {
+                pthread_mutex_lock(&server->game_mutex);
+                game_remove_player(&server->game, &player);
+                pthread_mutex_unlock(&server->game_mutex);
             }
-        }
-        if (new_session == NULL) {
-            Message message = message_init(MESSAGE_ERROR, "Cannot add player to game");
-            server_unicast(server, client, &message);
             return;
         }
 
         if (server_session_connect(new_session, &player, client, server->socket,
-                                   &server->outgoing_queue, &server->game) != 0) {
-            printf("[ERROR] Failed to create session for player: %s:%d\n",
-                   inet_ntoa(client->sin_addr), ntohs(client->sin_port));
-            /**
-             * TODO HERE
-             */
+                                   &server->outgoing_queue, &server->game,
+                                   &server->game_mutex) != 0) {
+            pthread_mutex_lock(&server->game_mutex);
+            game_remove_player(&server->game, &player);
+            pthread_mutex_unlock(&server->game_mutex);
+            Message error = message_init(MESSAGE_ERROR, "Unable to create player session");
+            server_unicast(server, client, &error);
             return;
         }
-        server->session_count++;
 
-        /**
-         * Move to session_handler thread.
-         */
-        char buffer[32];
-        snprintf(buffer, sizeof(buffer), "%d", new_session->id);
-        Message ack = message_init(MESSAGE_PLAYER_CONNECT_ACK, buffer);
+        pthread_mutex_lock(&server->game_mutex);
+        if (server->game.player_count == MAX_PLAYERS) {
+            server->game.state = STATE_READY;
+        }
+        pthread_mutex_unlock(&server->game_mutex);
+
+        char session_id[32];
+        snprintf(session_id, sizeof(session_id), "%u", (unsigned int)new_session->id);
+        Message ack = message_init(MESSAGE_PLAYER_CONNECT_ACK, session_id);
         ack.session_id = new_session->id;
         server_unicast(server, client, &ack);
 
         Message connect = message_init(MESSAGE_PLAYER_CONNECTED, new_session->player.id);
         server_broadcast(server, &connect);
 
-        if (server->game.player_count == MAX_PLAYERS) {
-            server->game.state = STATE_READY;
-        }
-        char game_buffer[128];
-        game_serialize(&server->game, game_buffer);
-        Message game_state = {0};
-        game_state.type = MESSAGE_GAME_STATE;
-        game_state.session_id = new_session->id;
-        memcpy(game_state.content, game_buffer, sizeof(game_state.content));
-        server_broadcast(server, &game_state);
-        /**
-         * Move to session_handler thread.
-         */
-
+        server_broadcast_game_state(server);
     } else {
-        // if (request.session_id != session->id) {
-        //     printf("[WARNING] Received invalid session ID from player: %s:%d\n",
-        //            inet_ntoa(client.sin_addr), ntohs(client.sin_port));
-        //     continue;
-        // }
-
         if (request->type == MESSAGE_PLAYER_DISCONNECT) {
             server_session_disconnect(session);
-            game_remove_player(&server->game, &session->player);
-            server->session_count--;
-            server->game.state = STATE_PAUSED;
-
-            /**
-             * Game will stay in pause
-             */
-
-            char game_buffer[128] = {0};
-            game_serialize(&server->game, game_buffer);
-            Message game_state = {0};
-            game_state.type = MESSAGE_GAME_STATE;
-            memcpy(game_state.content, game_buffer, sizeof(game_state.content));
-            server_broadcast(server, &game_state);
         } else {
-            server_session_process(session, &server->game, request);
+            server_session_process(session, request);
         }
     }
 }
@@ -460,7 +668,11 @@ int main(int argc, char *argv[]) {
 
     printf("[INFO] Server is running on %s:%s\n", server_ip, server_port);
 
+    Time last_physics_tick;
+    clock_gettime(CLOCK_MONOTONIC, &last_physics_tick);
     while (server.running) {
+        server_update_fsm(&server);
+
         Address client = {0};
         Message request = {0};
 
@@ -469,6 +681,16 @@ int main(int argc, char *argv[]) {
         }
 
         server_process_outgoing(&server);
+
+        Time now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        double elapsed =
+            (now.tv_sec - last_physics_tick.tv_sec) +
+            (now.tv_nsec - last_physics_tick.tv_nsec) / 1e9;
+        if (elapsed >= 1.0 / GAME_TICK_RATE) {
+            server_update_game_physics(&server);
+            last_physics_tick = now;
+        }
     }
 
     close(server.socket);

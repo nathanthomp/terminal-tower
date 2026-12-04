@@ -17,14 +17,6 @@
 typedef enum { STATUS_CONNECTING, STATUS_CONNECTED, STATUS_DISCONNECTED, STATUS_ERRORED } Status;
 
 typedef struct {
-    int width;
-    int height;
-
-    char *previous_screen;
-    char *current_screen;
-} Terminal;
-
-typedef struct {
     bool running;
     int socket;
     Address server;
@@ -110,7 +102,12 @@ void *client_network_handler(void *arg) {
     client_set_status(client, STATUS_CONNECTED);
 
     Game game;
-    game_deserialize(&game, game_response.content);
+    if (!game_deserialize(&game, game_response.content)) {
+        fprintf(stderr, "[ERROR] Invalid game state received from server\n");
+        client_set_status(client, STATUS_ERRORED);
+        client_stop(client);
+        return NULL;
+    }
     client_set_game(client, &game);
 
     while (client_running(client)) {
@@ -121,7 +118,12 @@ void *client_network_handler(void *arg) {
             switch (message.type) {
             case MESSAGE_GAME_STATE: {
                 Game game;
-                game_deserialize(&game, message.content);
+                if (!game_deserialize(&game, message.content)) {
+                    fprintf(stderr, "[ERROR] Invalid game state received from server\n");
+                    client_set_status(client, STATUS_ERRORED);
+                    client_stop(client);
+                    break;
+                }
                 client_set_game(client, &game);
                 break;
             }
@@ -135,6 +137,7 @@ void *client_network_handler(void *arg) {
             }
             case MESSAGE_ERROR: {
                 printf("[ERROR] Server error: %s\n", message.content);
+                client_set_status(client, STATUS_ERRORED);
                 client_stop(client);
                 break;
             }
@@ -144,7 +147,11 @@ void *client_network_handler(void *arg) {
         }
     }
 
-    client_set_status(client, STATUS_DISCONNECTED);
+    Status status;
+    client_get_status(client, &status);
+    if (status != STATUS_ERRORED) {
+        client_set_status(client, STATUS_DISCONNECTED);
+    }
 
     Message disconnect = message_init(MESSAGE_PLAYER_DISCONNECT, "Disconnecting");
     protocol_send(client->socket, &disconnect, &client->server);
@@ -189,30 +196,30 @@ void *client_input_handler(void *arg) {
 }
 
 int client_resolve_address(const char *server_name, const char *server_port, Address *server) {
+    struct addrinfo hints = {0};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_protocol = IPPROTO_UDP;
+
+    struct addrinfo *result = NULL;
+    int status = getaddrinfo(server_name, server_port, &hints, &result);
+    if (status != 0) {
+        printf("[ERROR] Failed to resolve server address: %s\n", gai_strerror(status));
+        return EXIT_FAILURE;
+    }
+
+    *server = *(struct sockaddr_in *)result->ai_addr;
+    freeaddrinfo(result);
+
     /**
      * Commented out for testing purposes.
      */
-    // struct addrinfo hints = {0};
-    // hints.ai_family = AF_INET;
-    // hints.ai_socktype = SOCK_DGRAM;
-    // hints.ai_protocol = IPPROTO_UDP;
-
-    // struct addrinfo *result = NULL;
-    // int status = getaddrinfo(server_name, server_port, &hints, &result);
-    // if (status != 0) {
-    //     printf("[ERROR] Failed to resolve server address: %s\n", gai_strerror(status));
+    // server->sin_family = AF_INET;
+    // server->sin_port = htons(atoi(server_port));
+    // if (inet_pton(AF_INET, "0.0.0.0", &server->sin_addr) <= 0) {
+    //     printf("[ERROR] Invalid server address: %s\n", server_name);
     //     return EXIT_FAILURE;
     // }
-
-    // *server = *(struct sockaddr_in *)result->ai_addr;
-    // freeaddrinfo(result);
-
-    server->sin_family = AF_INET;
-    server->sin_port = htons(atoi(server_port));
-    if (inet_pton(AF_INET, "0.0.0.0", &server->sin_addr) <= 0) {
-        printf("[ERROR] Invalid server address: %s\n", server_name);
-        return EXIT_FAILURE;
-    }
 
     return EXIT_SUCCESS;
 }
@@ -267,8 +274,17 @@ int client_init(Client *client, Address *server) {
     return EXIT_SUCCESS;
 }
 
-void client_terminal_init(Terminal *terminal, int width, int height, char *previous_screen,
-                          char *current_screen) {
+typedef struct {
+    int width;
+    int height;
+
+    char *previous_screen;
+    char *current_screen;
+} Terminal;
+
+void terminal_init(Terminal *terminal, int width, int height, char *previous_screen,
+                   char *current_screen) {
+
     terminal->width = width;
     terminal->height = height;
 
@@ -285,27 +301,56 @@ void client_terminal_init(Terminal *terminal, int width, int height, char *previ
     fflush(stdout);
 }
 
-void client_terminal_render(Client *client, Terminal *terminal) {
+void terminal_clear() {
+    printf("\033[2J");
+    printf("\033[H");
+    printf("\033[?25h");
+    fflush(stdout);
+}
+
+static void terminal_set_cell(Terminal *terminal, const int x, const int y, const char value) {
+    if (x >= 0 && x < terminal->width && y >= 0 && y < terminal->height) {
+        terminal->current_screen[y * terminal->width + x] = value;
+    }
+}
+
+static void terminal_draw_text(Terminal *terminal, int x, const int y, const char *text) {
+    for (size_t i = 0; text[i] != '\0'; i++, x++) {
+        terminal_set_cell(terminal, x, y, text[i]);
+    }
+}
+
+static int terminal_view_start(const int player_position, const int view_size, const int map_size) {
+    int start = player_position - view_size / 2;
+    if (start < 0) {
+        return 0;
+    }
+    if (start + view_size > map_size) {
+        return map_size - view_size;
+    }
+    return start;
+}
+
+void terminal_render(Terminal *terminal, Client *client) {
+    if (terminal->width < 3 || terminal->height < 5) {
+        return;
+    }
+
     memset(terminal->current_screen, ' ', terminal->width * terminal->height);
 
-    // Draw border and corners
     for (int x = 0; x < terminal->width; x++) {
-        terminal->current_screen[x] = '-';
-        terminal->current_screen[(terminal->height - 1) * terminal->width + x] = '-';
+        terminal_set_cell(terminal, x, 0, '-');
+        terminal_set_cell(terminal, x, terminal->height - 1, '-');
     }
     for (int y = 0; y < terminal->height; y++) {
-        terminal->current_screen[y * terminal->width] = '|';
-        terminal->current_screen[y * terminal->width + terminal->width - 1] = '|';
+        terminal_set_cell(terminal, 0, y, '|');
+        terminal_set_cell(terminal, terminal->width - 1, y, '|');
     }
-    terminal->current_screen[0] = '+';
-    terminal->current_screen[terminal->width - 1] = '+';
-    terminal->current_screen[(terminal->height - 1) * terminal->width] = '+';
-    terminal->current_screen[(terminal->height - 1) * terminal->width + terminal->width - 1] = '+';
+    terminal_set_cell(terminal, 0, 0, '+');
+    terminal_set_cell(terminal, terminal->width - 1, 0, '+');
+    terminal_set_cell(terminal, 0, terminal->height - 1, '+');
+    terminal_set_cell(terminal, terminal->width - 1, terminal->height - 1, '+');
 
-    /**
-     * Draw header
-     * Client Status | Game State
-     */
     char header[64];
 
     Status status;
@@ -333,37 +378,81 @@ void client_terminal_render(Client *client, Terminal *terminal) {
     Game game;
     client_get_game(client, &game);
 
-    char game_state[16];
+    const char *instructions;
+    const char *center_text = NULL;
     switch (game.state) {
     case STATE_WAITING:
-        snprintf(game_state, sizeof(game_state), "Waiting");
+        center_text = "Waiting for player";
+        instructions = "Q quit";
         break;
     case STATE_READY:
-        snprintf(game_state, sizeof(game_state), "Ready");
+        center_text = "Ready to start";
+        instructions = "Enter start | Q quit";
         break;
     case STATE_PLAYING:
-        snprintf(game_state, sizeof(game_state), "Playing");
+        instructions = "A/D move | Space jump | Q quit";
         break;
     case STATE_PAUSED:
-        snprintf(game_state, sizeof(game_state), "Paused");
+        center_text = "Waiting for player to reconnect";
+        instructions = "Q quit";
         break;
-    case STATE_OVER:
-        snprintf(game_state, sizeof(game_state), "Over");
+    case STATE_ENDED:
+        center_text = "Game ended";
+        instructions = "Enter reset | Q quit";
         break;
     default:
-        snprintf(game_state, sizeof(game_state), "Unknown");
+        center_text = "Unknown game state";
+        instructions = "Q quit";
         break;
     }
 
-    snprintf(header, sizeof(header), "%s | %s", client_status, game_state);
-    int header_length = strlen(header);
-    int header_x = (terminal->width - header_length) / 2;
-    int header_y = 1;
-    for (int i = 0; i < header_length; i++) {
-        terminal->current_screen[header_y * terminal->width + header_x + i] = header[i];
+    snprintf(header, sizeof(header), "Terminal Tower | %s | %s", client_status, instructions);
+    terminal_draw_text(terminal, (terminal->width - (int)strlen(header)) / 2, 1, header);
+    for (int x = 1; x < terminal->width - 1; x++) {
+        terminal_set_cell(terminal, x, 2, '-');
     }
 
-    // Render
+    if (game.state == STATE_PLAYING) {
+        const int map_top = 4;
+        const int view_width =
+            terminal->width - 2 < GAME_MAP_WIDTH ? terminal->width - 2 : GAME_MAP_WIDTH;
+        const int view_height = terminal->height - map_top - 1 < GAME_MAP_HEIGHT
+                                    ? terminal->height - map_top - 1
+                                    : GAME_MAP_HEIGHT;
+        if (view_width > 0 && view_height > 0) {
+            int player_x = GAME_MAP_WIDTH / 2;
+            int player_y = GAME_MAP_HEIGHT / 2;
+            for (size_t i = 0; i < game.player_count; i++) {
+                if (strcmp(game.players[i].id, client->id) == 0) {
+                    player_x = game.players[i].x;
+                    player_y = game.players[i].y;
+                    break;
+                }
+            }
+
+            const int map_left = terminal_view_start(player_x, view_width, GAME_MAP_WIDTH);
+            const int map_row = terminal_view_start(player_y, view_height, GAME_MAP_HEIGHT);
+            for (int y = 0; y < view_height; y++) {
+                for (int x = 0; x < view_width; x++) {
+                    char tile = game.map.tiles[(map_row + y) * GAME_MAP_WIDTH + map_left + x];
+                    terminal_set_cell(terminal, x + 1, map_top + y, tile);
+                }
+            }
+
+            for (size_t i = 0; i < game.player_count; i++) {
+                const Player *player = &game.players[i];
+                char marker = strcmp(player->id, client->id) == 0 ? '@' : 'O';
+                int screen_x = player->x - map_left + 1;
+                int screen_y = player->y - map_row + map_top;
+                terminal_set_cell(terminal, screen_x, screen_y, marker);
+            }
+        }
+    } else {
+        int body_center_y = (3 + terminal->height - 2) / 2;
+        int text_x = (terminal->width - (int)strlen(center_text)) / 2;
+        terminal_draw_text(terminal, text_x, body_center_y, center_text);
+    }
+
     for (int y = 0; y < terminal->height; y++) {
         for (int x = 0; x < terminal->width; x++) {
             int index = y * terminal->width + x;
@@ -375,13 +464,6 @@ void client_terminal_render(Client *client, Terminal *terminal) {
         }
     }
 
-    fflush(stdout);
-}
-
-void client_terminal_clear(Terminal *terminal) {
-    printf("\033[2J");
-    printf("\033[H");
-    printf("\033[?25h");
     fflush(stdout);
 }
 
@@ -413,7 +495,7 @@ int main(int argc, char *argv[]) {
     Terminal terminal = {0};
     char previous_screen[size.ws_col * size.ws_row];
     char current_screen[size.ws_col * size.ws_row];
-    client_terminal_init(&terminal, size.ws_col, size.ws_row, previous_screen, current_screen);
+    terminal_init(&terminal, size.ws_col, size.ws_row, previous_screen, current_screen);
 
     while (client_running(&client)) {
         /**
@@ -430,20 +512,30 @@ int main(int argc, char *argv[]) {
             }
 
             switch (input) {
-            case 'a': {
-                Message message = message_init(MESSAGE_PLAYER_MOVE, "left");
-                protocol_send(client.socket, &message, &client.server);
+            case 'a':
+            case 'd': {
+                Game game;
+                client_get_game(&client, &game);
+                if (game.state == STATE_PLAYING) {
+                    const char *direction = input == 'a' ? "left" : "right";
+                    Message message = message_init(MESSAGE_PLAYER_MOVE, direction);
+                    protocol_send(client.socket, &message, &client.server);
+                }
                 break;
             }
-            case 'd': {
-                Message message = message_init(MESSAGE_PLAYER_MOVE, "right");
-                protocol_send(client.socket, &message, &client.server);
+            case ' ': {
+                Game game;
+                client_get_game(&client, &game);
+                if (game.state == STATE_PLAYING) {
+                    Message message = message_init(MESSAGE_PLAYER_JUMP, "jump");
+                    protocol_send(client.socket, &message, &client.server);
+                }
                 break;
             }
             case '\n': {
                 Game game;
                 client_get_game(&client, &game);
-                if (game.state == STATE_READY) {
+                if (game.state == STATE_READY || game.state == STATE_ENDED) {
                     Message message = message_init(MESSAGE_GAME_START, "start");
                     protocol_send(client.socket, &message, &client.server);
                 }
@@ -463,7 +555,7 @@ int main(int argc, char *argv[]) {
         /**
          * 4. Render game
          */
-        client_terminal_render(&client, &terminal);
+        terminal_render(&terminal, &client);
 
         /**
          * 5. Wait for next frame ~30 FPS.
@@ -477,7 +569,7 @@ int main(int argc, char *argv[]) {
     pthread_join(client.network_handler, NULL);
     pthread_join(client.input_handler, NULL);
 
-    client_terminal_clear(&terminal);
+    terminal_clear();
 
     queue_destroy(&client.input_queue);
     close(client.socket);
