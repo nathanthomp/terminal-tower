@@ -74,55 +74,30 @@ void client_set_game(Client *client, const Game *game) {
 void *client_network_handler(void *arg) {
     Client *client = (Client *)arg;
 
-    char server_ip[INET_ADDRSTRLEN];
-    if (inet_ntop(AF_INET, &client->server.sin_addr, server_ip, sizeof(server_ip)) == NULL) {
-        perror("[ERROR] Failed to format server address");
-        client_set_status(client, STATUS_ERRORED);
-        client_stop(client);
-        return NULL;
-    }
-
-    fprintf(stderr, "[DEBUG] Sending PLAYER_CONNECT to %s:%u\n", server_ip,
-            ntohs(client->server.sin_port));
     Message connect_request = message_init(MESSAGE_PLAYER_CONNECT, client->id);
-    Result send_result = protocol_send(client->socket, &connect_request, &client->server);
-    if (send_result != RESULT_SENT) {
-        fprintf(stderr, "[ERROR] Failed to send PLAYER_CONNECT to %s:%u\n", server_ip,
-                ntohs(client->server.sin_port));
-        client_set_status(client, STATUS_ERRORED);
-        client_stop(client);
-        return NULL;
-    }
+    protocol_send(client->socket, &connect_request, &client->server);
 
     Message connect_response;
-    fprintf(stderr, "[DEBUG] Waiting up to %d seconds for PLAYER_CONNECT_ACK\n",
-            PROTOCOL_TIMEOUT_SECONDS);
     Result connection_result = protocol_wait(client->socket, &connect_response, &client->server,
                                              MESSAGE_PLAYER_CONNECT_ACK, PROTOCOL_TIMEOUT_SECONDS);
 
     if (connection_result < 0) {
         client_set_status(client, STATUS_ERRORED);
-        fprintf(stderr, "[ERROR] No PLAYER_CONNECT_ACK received (result=%d)\n",
-                connection_result);
+        printf("[ERROR] Unable to connect to server\n");
         client_stop(client);
         return NULL;
     }
-    fprintf(stderr, "[DEBUG] Received PLAYER_CONNECT_ACK (session=%u)\n",
-            connect_response.session_id);
 
     Message game_response;
-    fprintf(stderr, "[DEBUG] Waiting up to %d seconds for initial GAME_STATE\n",
-            PROTOCOL_TIMEOUT_SECONDS);
     Result game_result = protocol_wait(client->socket, &game_response, &client->server,
                                        MESSAGE_GAME_STATE, PROTOCOL_TIMEOUT_SECONDS);
 
     if (game_result < 0) {
         client_set_status(client, STATUS_ERRORED);
-        fprintf(stderr, "[ERROR] No initial GAME_STATE received (result=%d)\n", game_result);
+        printf("[ERROR] Unable to get game state from server\n");
         client_stop(client);
         return NULL;
     }
-    fprintf(stderr, "[DEBUG] Received initial GAME_STATE; deserializing\n");
 
     client_set_status(client, STATUS_CONNECTED);
 
@@ -221,7 +196,6 @@ void *client_input_handler(void *arg) {
 }
 
 int client_resolve_address(const char *server_name, const char *server_port, Address *server) {
-    fprintf(stderr, "[DEBUG] Resolving server %s:%s\n", server_name, server_port);
     struct addrinfo hints = {0};
     hints.ai_family = AF_INET;
     hints.ai_socktype = SOCK_DGRAM;
@@ -230,7 +204,7 @@ int client_resolve_address(const char *server_name, const char *server_port, Add
     struct addrinfo *result = NULL;
     int status = getaddrinfo(server_name, server_port, &hints, &result);
     if (status != 0) {
-        fprintf(stderr, "[ERROR] Failed to resolve server address: %s\n", gai_strerror(status));
+        printf("[ERROR] Failed to resolve server address: %s\n", gai_strerror(status));
         return EXIT_FAILURE;
     }
 
@@ -244,7 +218,6 @@ int client_resolve_address(const char *server_name, const char *server_port, Add
     }
 
     printf("[INFO] Resolved server address: %s:%u\n", ip, ntohs(server->sin_port));
-    fflush(stdout);
     freeaddrinfo(result);
 
     /**
@@ -274,12 +247,9 @@ int client_init(Client *client, Address *server) {
     }
 
     client->socket = socket_fd;
-    fprintf(stderr, "[DEBUG] UDP socket created; destination is %s:%u\n",
-            inet_ntoa(server->sin_addr), ntohs(server->sin_port));
 
     char player_id[MAX_PLAYER_ID_LENGTH];
     printf("Enter player id: ");
-    fflush(stdout);
     if (fgets(player_id, sizeof(player_id), stdin) == NULL) {
         printf("[ERROR] Bad input\n");
         close(socket_fd);
