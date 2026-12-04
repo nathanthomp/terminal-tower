@@ -240,52 +240,33 @@ void *client_input_handler(void *arg) {
 int client_resolve_address(const char *server_name, const char *server_port, Address *server,
                            bool verbose) {
     if (verbose) {
-        fprintf(stderr, "[DEBUG] Configuring server destination for %s:%s\n", server_name,
+        fprintf(stderr, "[DEBUG] Resolving server hostname %s on UDP port %s\n", server_name,
                 server_port);
-        fprintf(stderr,
-                "[DEBUG] Hostname resolution is currently commented out; client code uses "
-                "hardcoded address 0.0.0.0\n");
     }
-    // struct addrinfo hints = {0};
-    // hints.ai_family = AF_INET;
-    // hints.ai_socktype = SOCK_DGRAM;
-    // hints.ai_protocol = IPPROTO_UDP;
 
-    // struct addrinfo *result = NULL;
-    // int status = getaddrinfo(server_name, server_port, &hints, &result);
-    // if (status != 0) {
-    //     printf("[ERROR] Failed to resolve server address: %s\n", gai_strerror(status));
-    //     return EXIT_FAILURE;
-    // }
+    struct addrinfo hints = {0};
+    hints.ai_family = AF_INET;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_protocol = IPPROTO_UDP;
 
-    // *server = *(struct sockaddr_in *)result->ai_addr;
-
-    // char ip[INET_ADDRSTRLEN];
-    // if (inet_ntop(AF_INET, &server->sin_addr, ip, sizeof(ip)) == NULL) {
-    //     perror("inet_ntop");
-    //     freeaddrinfo(result);
-    //     return EXIT_FAILURE;
-    // }
-
-    // printf("[INFO] Resolved server address: %s:%u\n", ip, ntohs(server->sin_port));
-    // freeaddrinfo(result);
-
-    /**
-     * Commented out for testing purposes.
-     */
-    server->sin_family = AF_INET;
-    server->sin_port = htons(atoi(server_port));
-    if (inet_pton(AF_INET, "0.0.0.0", &server->sin_addr) <= 0) {
-        printf("[ERROR] Invalid server address: %s\n", server_name);
+    struct addrinfo *result = NULL;
+    int status = getaddrinfo(server_name, server_port, &hints, &result);
+    if (status != 0) {
+        fprintf(stderr, "[ERROR] Failed to resolve server address: %s\n", gai_strerror(status));
         return EXIT_FAILURE;
     }
 
+    *server = *(struct sockaddr_in *)result->ai_addr;
+    freeaddrinfo(result);
+
     if (verbose) {
         char server_ip[INET_ADDRSTRLEN];
-        if (inet_ntop(AF_INET, &server->sin_addr, server_ip, sizeof(server_ip)) != NULL) {
-            fprintf(stderr, "[DEBUG] Configured UDP destination: %s:%u\n", server_ip,
-                    ntohs(server->sin_port));
+        if (inet_ntop(AF_INET, &server->sin_addr, server_ip, sizeof(server_ip)) == NULL) {
+            perror("[ERROR] Failed to format resolved server address");
+            return EXIT_FAILURE;
         }
+        fprintf(stderr, "[DEBUG] Resolved UDP destination: %s:%u\n", server_ip,
+                ntohs(server->sin_port));
     }
 
     return EXIT_SUCCESS;
