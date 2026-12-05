@@ -1,4 +1,6 @@
-# Concurrency
+# Concurrency and Game Behavior Design
+
+This game will use a multi-threaded concurrency model on the server to handle multiple client connections and game state updates. Each client will have its own dedicated thread on the server, allowing for simultaneous processing of messages and game state updates. The server will maintain a shared game state that is updated in a thread-safe manner using mutual-exclusion locks and message queues.
 
 ## Server Concurrency Model Selection
 
@@ -8,39 +10,67 @@
 
 ## Client State & Turn Synchronization Scheme
 
+When a client connects to the server, it will establish a session on the server and receive a session ID. Once there are two clients connected, either player can send a game start message which will initiate the game.
+
 ```mermaid
 sequenceDiagram
-    autonumber
     actor Client1 as Player1
     participant Server as Game Server
     actor Client2 as Player2
 
-    Client1->>Server: PLAYER_CONNECT (id: "Player1")
-    Server->>Client1: PLAYER_CONNECT_ACK (session: "1234567890")
-    Note over Server: Broadcast PLAYER_CONNECTED (id: "Player1")
-    Note over Server: Broadcast GAME_WAIT
+    Client1->>Server: PLAYER_CONNECT
+    Server-->>Client1: PLAYER_CONNECT_ACK
+    Server-->>Client1: PLAYER_CONNECTED       
+    Server-->>Client1: GAME_STATE
 
-    Client2->>Server: PLAYER_CONNECT (id: "Player2")
-    Note over Server: Broadcast PLAYER_CONNECTED (id: "Player2")
-    Note over Server: Broadcast GAME_READY
+    Client2->>Server: PLAYER_CONNECT
+    Server-->>Client2: PLAYER_CONNECT_ACK
+    par
+        Server-->>Client1: PLAYER_CONNECTED
+    and
+        Server-->>Client2: PLAYER_CONNECTED
+    end
+    Server-->>Client2: GAME_STATE
 
-    Client1->>Server: GAME_START
-    Note over Server: Broadcast GAME_STARTED
+    alt Player 1 Starts Game
+        Client1->>Server: GAME_START
+    else Player 2 Starts Game
+        Client2->>Server: GAME_START
+    end
 
-    Client1->>Server: PLAYER_MOVE (x: 30, y: 0)
-    Note over Server: Server validates: Is this a valid location?
-    Note over Server: Add move command to game's command queue
-    alt Valid
-        Note over Server: Process all movements and update game state
-        Note over Server: Broadcast updated player positions
-        Server-->>Client1: PLAYER_UPDATE (Players)
-        Server-->>Client2: PLAYER_UPDATE (Players)
-    else Game Over
-        Note over Server: Updated player position reslts in a win condition
-        Server->>Client1: GAME_END (Game)
-        Server->>Client2: GAME_END (Game)
-    else Invalid
-        Server-->>Client1: ERROR ("Invalid Move")
+    par
+        Server-->>Client1: GAME_STATE
+    and
+        Server-->>Client2: GAME_STATE
+    end
+```
+
+Once the game has started, the server will maintain the game state and broadcast updates to both clients. Each client will be responsible for rendering the game state on their own terminal, and sending updates to the server about their actions.
+
+Since this game is real-time and does not have traditional turns, the game will be designed to allow both players to move simultaneously and the server will validate each player's actions and update the game state accordingly. The server will broadcast the updated game state to both clients after each update, ensuring that both clients are synchronized with the latest game state.
+
+```mermaid
+sequenceDiagram
+    actor Client1 as Player1
+    participant Server as Game Server
+    actor Client2 as Player2
+
+    Client1->>Server: PLAYER_MOVE
+    alt Valid Move
+        par
+            Server-->>Client1: GAME_STATE
+        and
+            Server-->>Client2: GAME_STATE
+        end
+    end
+
+    Client2->>Server: PLAYER_MOVE
+    alt Valid Move
+        par
+            Server-->>Client1: GAME_STATE
+        and
+            Server-->>Client2: GAME_STATE
+        end
     end
 ```
 

@@ -1,7 +1,6 @@
 # Nathan Thompson
-# 11/20/2026
-# Sprint 4
-
+# 12/4/2026
+# Sprint 4/5
 annotations: []
 smart_annotations: []
 nodes:
@@ -54,95 +53,22 @@ nodes:
     configuration:
       - name: node.cfg
         content: |-
-          sudo ip link set eth0 up
-          sudo udhcpc -i eth0
-
-          ip addr show eth0
-          ip route
-          cat /etc/resolv.conf
-
-          sudo apk update
-          sudo apk add git
-          sync
-    cpu_limit: null
-    cpus: null
-    data_volume: null
-    hide_links: false
-    id: n1
-    image_definition: null
-    label: NT-CLIENT1
-    node_definition: alpine
-    parameters: {}
-    priority: null
-    pyats:
-      username: null
-      password: null
-      enable_password: null
-    ram: null
-    tags: []
-    x: 200
-    y: -80
-    interfaces:
-      - id: i0
-        label: eth0
-        mac_address: null
-        type: physical
-        slot: 0
-  - boot_disk_size: null
-    configuration:
-      - name: node.cfg
-        content: |-
-          sudo ip link set eth0 up
-          sudo udhcpc -i eth0
-
-          ip addr show eth0
-          ip route
-          cat /etc/resolv.conf
-
-          sudo apk update
-          sudo apk add git
-          sync
-    cpu_limit: null
-    cpus: null
-    data_volume: null
-    hide_links: false
-    id: n2
-    image_definition: null
-    label: NT-CLIENT2
-    node_definition: alpine
-    parameters: {}
-    priority: null
-    pyats:
-      username: null
-      password: null
-      enable_password: null
-    ram: null
-    tags: []
-    x: 40
-    y: -80
-    interfaces:
-      - id: i0
-        label: eth0
-        mac_address: null
-        type: physical
-        slot: 0
-  - boot_disk_size: null
-    configuration:
-      - name: node.cfg
-        content: |-
           sudo ip addr add 192.168.20.100/24 dev eth0
           sudo ip link set eth0 up
           sudo ip route add default via 192.168.20.1
           echo "nameserver 192.168.20.1" | sudo tee /etc/resolv.conf
 
           sudo apk update
+          sudo apk add build-base
+          sudo apk add linux-headers
           sudo apk add git
+
           sync
     cpu_limit: null
     cpus: null
     data_volume: null
     hide_links: false
-    id: n3
+    id: n1
     image_definition: null
     label: NT-SERVER
     node_definition: alpine
@@ -168,7 +94,7 @@ nodes:
     cpus: null
     data_volume: null
     hide_links: false
-    id: n4
+    id: n2
     image_definition: null
     label: ext-conn
     node_definition: external_connector
@@ -188,9 +114,95 @@ nodes:
         mac_address: null
         type: physical
         slot: 0
+  - boot_disk_size: null
+    configuration:
+      - name: node.cfg
+        content: |-
+          hostname NT-CLIENT2
+
+          sudo ip link set eth0 up
+          sudo udhcpc -i eth0
+
+          ip addr show eth0
+          ip route
+          cat /etc/resolv.conf
+
+          sudo apk update
+          sudo apk add build-base
+          sudo apk add linux-headers
+          sudo apk add git
+
+          sync
+    cpu_limit: null
+    cpus: null
+    data_volume: null
+    hide_links: false
+    id: n3
+    image_definition: null
+    label: NT-CLIENT2
+    node_definition: alpine
+    parameters: {}
+    priority: null
+    pyats:
+      username: null
+      password: null
+      enable_password: null
+    ram: null
+    tags: []
+    x: 40
+    y: -80
+    interfaces:
+      - id: i0
+        label: eth0
+        mac_address: null
+        type: physical
+        slot: 0
+  - boot_disk_size: null
+    configuration:
+      - name: node.cfg
+        content: |-
+          hostname NT-CLIENT1
+
+          sudo ip link set eth0 up
+          sudo udhcpc -i eth0
+
+          ip addr show eth0
+          ip route
+          cat /etc/resolv.conf
+
+          sudo apk update
+          sudo apk add build-base
+          sudo apk add linux-headers
+          sudo apk add git
+
+          sync
+    cpu_limit: null
+    cpus: null
+    data_volume: null
+    hide_links: false
+    id: n4
+    image_definition: null
+    label: NT-CLIENT1
+    node_definition: alpine
+    parameters: {}
+    priority: null
+    pyats:
+      username: null
+      password: null
+      enable_password: null
+    ram: null
+    tags: []
+    x: 200
+    y: -80
+    interfaces:
+      - id: i0
+        label: eth0
+        mac_address: null
+        type: physical
+        slot: 0
 links:
   - id: l0
-    n1: n4
+    n1: n2
     n2: n0
     i1: i0
     i2: i1
@@ -200,23 +212,27 @@ links:
     n1: n1
     n2: n0
     i1: i0
+    i2: i4
+    conditioning:
+      latency: 100
+      loss: 15
+      jitter: 20
+      enabled: false
+    label: NT-SERVER-eth0<->NT-R1-GigabitEthernet0/3
+  - id: l2
+    n1: n4
+    n2: n0
+    i1: i0
     i2: i2
     conditioning: {}
     label: NT-CLIENT1-eth0<->NT-R1-GigabitEthernet0/1
-  - id: l2
-    n1: n2
+  - id: l3
+    n1: n3
     n2: n0
     i1: i0
     i2: i3
     conditioning: {}
     label: NT-CLIENT2-eth0<->NT-R1-GigabitEthernet0/2
-  - id: l3
-    n1: n3
-    n2: n0
-    i1: i0
-    i2: i4
-    conditioning: {}
-    label: NT-SERVER-eth0<->NT-R1-GigabitEthernet0/3
 lab:
   description: ''
   notes: ''

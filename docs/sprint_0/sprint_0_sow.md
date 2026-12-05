@@ -1,4 +1,4 @@
-# Game Selection & Scope
+# Game Statement of Work (SOW)
 
 - **Student Name**: Nathan Thompson
 - **Date**: 2026-09-18
