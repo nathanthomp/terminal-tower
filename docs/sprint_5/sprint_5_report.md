@@ -1,25 +1,23 @@
-Part A: Impairment & Stateful Reconnection Testing
+# Sprint 5 Report
 
-    CML Link Condition Parameters:
-        Screenshot of the active CML Link Condition properties on Gi0/3 (or client link) confirming 100ms–250ms latency, 20ms jitter, and 5–10% packet drop.
-    Wireshark Link Degradation Analysis:
-        Annotated screenshots from sprint_5_degraded_network.pcap isolating:
-            TCP Retransmissions (tcp.analysis.retransmission).
-            TCP Duplicate ACKs (tcp.analysis.duplicate_ack) and out-of-order delivery.
-            Timeouts and RTT delays during message exchanges.
-    Stateful Reconnection Console Logs:
-        Client and server terminal console outputs capturing an abrupt disconnection (ConnectionResetError / BrokenPipeError).
-        Server console logs confirming game state preservation in memory during the grace period.
-        Client reconnection output showing successful state resumption (STATE_RESUME) without loss of player score, turn order, or board progress.
+## Impairment & Stateful Reconnection Testing
 
-Part B: Architectural Choices & Project Retrospective
+![Link Impairments](images/link-conditions.png)
 
-    Architectural Model Selection (Threads vs. Selectors):
-        Detailed technical rationale for your concurrency model choice (threading vs. select / selectors).
-        Evaluation of trade-offs: resource overhead, context switching, synchronization primitives (mutex locks, queues), state isolation, and scalability.
-    Library Choices & Rationale:
-        Comprehensive table of Python standard libraries utilized (socket, argparse, threading, selectors, json, sys, etc.).
-        Explanation of why each library was selected and how it supports your custom protocol and application requirements.
-    Project Retrospective:
-        What Went Right: Highlights of successful design decisions, protocol schema clarity, network deployment, and resilience mechanisms.
-        What Could Be Improved: Honest self-reflection on implementation roadblocks encountered, alternative designs considered, potential performance optimizations, and features for future refinement.
+*Figure 1: Cisco Modeling Lab link conditions on the link between the router (NT-R0) on interface Gi0/3 and the server (NT-SERVER) on interface eth0. The link conditions used for this lab and gameplay implemetation are a latency of 100ms, jitter of 20ms, and a packet drop rate of 15%.*
+
+With the use of a custom UDP protocol, I was not able to capture the TCP retransmission, duplicate ACKs, or out-of-order delivery. However, I did implement these features in my protocol, seen in the `protocol.h` file.
+
+![Reconnection Logs](images/terminal-output.png)
+
+*Figure 2: Console output from NT-SERVER during stateful reconnection. The console output shows that the player Nathan disconnected and forced the game to pause, which stores the game state in memory. Once the player Nathan reconnects, shown by the player Nathan having a differernt session ID, the game state is resumed.*
+
+## Architectural Choices & Project Retrospective
+
+In this project, I chose to use threads as it is an industry standard for concurrency in C. While this decision does come with some memory overhead, I felt that the benefits of using threads outweighed the costs. Threads are a very well documented and widely used so the support for them is very good. I also felt that using threads would allow me to isolate the state of each player in the game, which was a requirement for this project. I used sychronization primitives such as mutex locks and queues to ensure that the state of each player was isolated and that there were no race conditions. I also felt that using threads would allow me to scale the game to support more players in the future.
+
+For this project, I chose to limit the amount of libraries used to only the standard c libraries, with the addition of pthreads for threading and termios for terminal input handling. I decided to use pthreads for threading because it is a very well documented and widely used library for threading in C. I also decided to use termios for terminal input handling because, after attempting to create my own input handling system that could handle non-blocking input, I realized that it was a lot more difficult than I had anticipated. After doing some research, I found that termios was the solution to platform independent non-blocking IO, which was a requirement for my game.
+
+Throughout this project, I felt like a lot of things went right, but there are many things that I would change if I were to create my own custom protocol again. I feel like I learned so much through the design and initial struggle of implementing socket programming in C and I was really excited to finally implement it. The protocol design was a lot of fun to implement, but there are some things that I didnt like about the design. I felt that the protocol was a little too verbose, and I would have liked to have seen a more compact design. I also felt that the protocol was a little too rigid, and I would have liked to have seen a more flexible design. Overall, I felt that the protocol was a good starting point, but there are definitely some areas that could be improved upon.
+
+I believe that this project will live on after the course is over, and I would like to continue to work on it in my free time. The game design of this game has a fun and unique concept, but I would have to create a graphical user interface for it to be more playable. Overall, I feel that this project has been a great learning experience, and I am excited to continue to work on it in the future.
